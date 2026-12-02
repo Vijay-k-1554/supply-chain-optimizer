@@ -15,6 +15,11 @@ ROOT = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(ROOT / "src"))
 
+from supply_chain_optimizer.live_playground import (  # noqa: E402
+    list_m5_parquet_filters,
+    query_processed_m5_parquet,
+    run_live_optimization,
+)
 from supply_chain_optimizer.optimization.quartic_study import (  # noqa: E402
     INITIALIZATION_LABELS,
     available_weights,
@@ -26,6 +31,12 @@ FORECAST_DIR = ROOT / "artifacts" / "forecasting"
 SIMULATION_DIR = ROOT / "artifacts" / "simulation"
 OPTIMIZATION_DIR = ROOT / "artifacts" / "optimization" / "8_day_sparse"
 QUARTIC_STUDY_DIR = ROOT / "artifacts" / "quartic_study"
+M5_PARQUET_DIR = (
+    ROOT / "data" / "subsets" / "m5_small" / "processed" / "sales_enriched"
+)
+M5_ETL_REPORT = (
+    ROOT / "data" / "subsets" / "m5_small" / "reports" / "m5_etl_report.json"
+)
 
 TABLE_DIR = ROOT / "reports" / "final_results" / "tables"
 FIGURE_DIR = ROOT / "reports" / "final_results" / "figures"
@@ -160,6 +171,7 @@ page = st.sidebar.radio(
     "Navigate",
     [
         "Project Overview",
+        "Live Playground",
         "Demand Forecasting",
         "Supply Chain Simulation",
         "Optimization Results",
@@ -173,9 +185,11 @@ st.sidebar.caption("Decision-Aware Non-Convex Optimization")
 st.sidebar.caption("M5 Dataset | PySpark | LightGBM | SciPy")
 
 st.sidebar.divider()
-st.sidebar.caption("Results are loaded from saved experiment artifacts.")
 st.sidebar.caption(
-    "No model training or optimization is triggered by this dashboard."
+    "Live Playground runs solvers and Parquet queries on demand."
+)
+st.sidebar.caption(
+    "Other pages display saved 28-day and 36-run study artifacts."
 )
 
 
@@ -1187,50 +1201,435 @@ elif page == "Quartic Study":
 
 
 # ============================================================
-# SAVED EXPERIMENT FIGURES
+# 7. LIVE PLAYGROUND
 # ============================================================
 
-st.divider()
-st.subheader("🖼️ Saved Experiment Figures")
+elif page == "Live Playground":
 
-figure_names = [
-    "01_demand_fulfilment.png",
-    "02_daily_shortage.png",
-    "03_baseline_inventory.png",
-    "04_baseline_cost_breakdown.png",
-    "05_optimized_warehouse_inventory.png",
-    "06_lp_vs_nc_utilization.png",
-]
+    st.title("⚡ Live Playground")
+    st.markdown(
+        "Run the **HiGHS LP**, **Greedy Heuristic**, and **SciPy trust-constr "
+        "Non-Convex Quartic** solvers live with custom parameters and What-If "
+        "stress tests, or query the PySpark-generated **Hive-partitioned M5 "
+        "Parquet** dataset."
+    )
 
-existing_figures = [
-    name
-    for name in figure_names
-    if (FIGURE_DIR / name).exists()
-]
+    tab_opt, tab_bda = st.tabs(
+        [
+            "⚡ Live Optimization & What-If",
+            "🗄️ Live M5 Parquet Explorer (BDA)",
+        ]
+    )
 
-if existing_figures:
+    with tab_opt:
+        with st.form("live_optimization_form"):
+            col_a, col_b, col_c = st.columns(3)
 
-    columns = st.columns(2)
+            with col_a:
+                live_scenario = st.selectbox(
+                    "Demand scenario",
+                    options=["low", "expected", "high"],
+                    index=1,
+                )
+                live_horizon = st.slider(
+                    "Planning horizon (days)",
+                    min_value=3,
+                    max_value=8,
+                    value=8,
+                )
 
-    for index, name in enumerate(existing_figures):
+            with col_b:
+                live_weight = st.select_slider(
+                    "Quartic regularizer weight (w)",
+                    options=[1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0],
+                    value=1000.0,
+                    format_func=lambda v: f"{v:,.0f}",
+                )
+                live_target_util = st.slider(
+                    "Target utilization (ρ)",
+                    min_value=0.15,
+                    max_value=0.85,
+                    value=0.45,
+                    step=0.05,
+                )
 
-        with columns[index % 2]:
+            with col_c:
+                live_init = st.selectbox(
+                    "NCO initialization",
+                    options=["lp_warm_start", "greedy_feasible"],
+                    format_func=lambda key: INITIALIZATION_LABELS.get(
+                        key, key
+                    ),
+                )
+                live_max_iter = st.slider(
+                    "Max NCO iterations",
+                    min_value=100,
+                    max_value=1000,
+                    value=500,
+                    step=100,
+                )
 
-            st.image(
-                str(FIGURE_DIR / name),
-                caption=(
-                    name.replace(".png", "")
-                    .replace("_", " ")
-                    .title()
-                ),
+            st.markdown("**What-If Operational Stress Test**")
+            s_col1, s_col2, s_col3 = st.columns(3)
+            with s_col1:
+                demand_scale = st.slider(
+                    "Demand multiplier",
+                    min_value=0.50,
+                    max_value=2.00,
+                    value=1.00,
+                    step=0.05,
+                )
+            with s_col2:
+                capacity_scale = st.slider(
+                    "Warehouse capacity scale",
+                    min_value=0.50,
+                    max_value=1.50,
+                    value=1.00,
+                    step=0.05,
+                )
+            with s_col3:
+                shortage_scale = st.slider(
+                    "Shortage penalty scale",
+                    min_value=0.50,
+                    max_value=2.00,
+                    value=1.00,
+                    step=0.25,
+                )
+
+            submitted = st.form_submit_button(
+                "🚀 Run Live Optimization",
+                type="primary",
                 use_container_width=True,
             )
 
-else:
-    st.info(
-        "No saved experiment figures were found in "
-        "reports/final_results/figures."
-    )
+        if submitted:
+            with st.spinner(
+                "Solving LP (HiGHS), Greedy Heuristic, and Non-Convex Quartic "
+                "(trust-constr)..."
+            ):
+                try:
+                    live_output = run_live_optimization(
+                        ROOT,
+                        demand_scenario=live_scenario,
+                        horizon_days=live_horizon,
+                        nonconvex_weight=live_weight,
+                        target_utilization=live_target_util,
+                        initialization=live_init,
+                        demand_scale=demand_scale,
+                        capacity_scale=capacity_scale,
+                        shortage_scale=shortage_scale,
+                        max_iterations=live_max_iter,
+                    )
+                    st.session_state["live_opt_result"] = live_output
+                    st.session_state["live_opt_params"] = {
+                        "scenario": live_scenario,
+                        "horizon": live_horizon,
+                        "weight": live_weight,
+                        "target_util": live_target_util,
+                        "initialization": live_init,
+                        "demand_scale": demand_scale,
+                        "capacity_scale": capacity_scale,
+                        "shortage_scale": shortage_scale,
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    st.error(
+                        f"Live solve failed for this configuration: {exc}"
+                    )
+
+        if "live_opt_result" in st.session_state:
+            live_res = st.session_state["live_opt_result"]
+            params = st.session_state["live_opt_params"]
+            comp_df = live_res["comparison_df"]
+            diag = live_res["diagnostics"]
+
+            lp_row = comp_df[comp_df["Model"] == "Linear Programming"].iloc[0]
+            nco_row = comp_df[comp_df["Model"] == "Non-Convex (Quartic)"].iloc[0]
+            greedy_row = comp_df[comp_df["Model"] == "Greedy Heuristic"].iloc[0]
+
+            st.caption(
+                f"Active live run: scenario={params['scenario']}, "
+                f"horizon={params['horizon']}d, weight={params['weight']:,.0f}, "
+                f"ρ={params['target_util']:.2f}, "
+                f"demand={params['demand_scale']:.2f}x, "
+                f"capacity={params['capacity_scale']:.2f}x, "
+                f"shortage_penalty={params['shortage_scale']:.2f}x"
+            )
+
+            m1, m2, m3, m4 = st.columns(4)
+            with m1:
+                show_metric(
+                    "LP Operating Cost",
+                    f"{lp_row['Operating Cost']:,.2f}",
+                    f"Solved in {lp_row['Runtime (s)']:.3f} s",
+                )
+            with m2:
+                show_metric(
+                    "NCO Operating Cost",
+                    f"{nco_row['Operating Cost']:,.2f}",
+                    f"Solved in {nco_row['Runtime (s)']:.2f} s",
+                )
+            with m3:
+                show_metric(
+                    "Greedy Operating Cost",
+                    f"{greedy_row['Operating Cost']:,.2f}",
+                    f"Solved in {greedy_row['Runtime (s)']:.3f} s",
+                )
+            with m4:
+                show_metric(
+                    "NCO Fulfilment / Target MAE",
+                    f"{nco_row['Fulfilment (%)']:.2f}%",
+                    f"Target MAE: {nco_row['Target MAE']:.4f}",
+                )
+
+            if diag["feasible"] and diag["converged"]:
+                st.success(
+                    f"Feasible & Converged in {diag['iterations']} iterations "
+                    f"({nco_row['Runtime (s)']:.2f} s) | KKT residual: "
+                    f"{diag['kkt_residual']:.2e} <= {diag['kkt_threshold']:.1e}"
+                )
+            elif diag["feasible"]:
+                st.warning(
+                    f"Feasible after {diag['iterations']} iterations, but KKT "
+                    f"residual {diag['kkt_residual']:.2e} exceeds threshold "
+                    f"{diag['kkt_threshold']:.1e} ({diag['solver_message']})."
+                )
+            else:
+                st.error(
+                    f"Solution infeasible: eq={diag['max_equality_violation']:.2e}, "
+                    f"ineq={diag['max_inequality_violation']:.2e}, "
+                    f"min_var={diag['minimum_variable']:.2e}"
+                )
+
+            st.subheader("Live Model Comparison")
+            st.dataframe(comp_df, use_container_width=True)
+
+            c_left, c_right = st.columns(2)
+
+            with c_left:
+                st.subheader("Live Cost Breakdown")
+                cost_chart = (
+                    alt.Chart(live_res["cost_breakdown_df"])
+                    .mark_bar()
+                    .encode(
+                        x=alt.X("Model:N", title=None),
+                        y=alt.Y("Cost:Q", title="Cost"),
+                        color=alt.Color("Component:N", title="Cost Component"),
+                        tooltip=["Model:N", "Component:N", "Cost:Q"],
+                    )
+                    .properties(height=360)
+                )
+                st.altair_chart(cost_chart, use_container_width=True)
+
+            with c_right:
+                st.subheader("Warehouse Utilization vs Target ρ")
+                util_df = live_res["utilization_df"]
+                util_focus = util_df[
+                    util_df["Model"].isin(
+                        ["Linear Programming", "Non-Convex (Quartic)"]
+                    )
+                ]
+                util_lines = (
+                    alt.Chart(util_focus)
+                    .mark_line(point=True)
+                    .encode(
+                        x=alt.X("Day:O", title="Planning Day"),
+                        y=alt.Y(
+                            "Utilization:Q",
+                            title="Utilization (Inventory / Capacity)",
+                        ),
+                        color=alt.Color("Warehouse:N", title="Warehouse"),
+                        strokeDash=alt.StrokeDash(
+                            "Model:N", title="Model"
+                        ),
+                        tooltip=[
+                            "Model:N",
+                            "Warehouse:N",
+                            "Date:N",
+                            alt.Tooltip("Utilization:Q", format=".4f"),
+                        ],
+                    )
+                    .properties(height=360)
+                )
+                target_rule = (
+                    alt.Chart(
+                        pd.DataFrame({"Target": [params["target_util"]]})
+                    )
+                    .mark_rule(color="red", strokeDash=[6, 4])
+                    .encode(y="Target:Q")
+                )
+                st.altair_chart(
+                    util_lines + target_rule, use_container_width=True
+                )
+
+            with st.expander("Live Solver & KKT Diagnostics"):
+                st.json(diag)
+        else:
+            st.info(
+                "Adjust any scenario, quartic weight, target utilization, or "
+                "What-If stress sliders above and click **Run Live Optimization**."
+            )
+
+    with tab_bda:
+        etl_report = load_json(M5_ETL_REPORT)
+        if etl_report is not None:
+            st.subheader("PySpark ETL Validation Summary")
+            row_counts = etl_report.get("row_counts", {})
+            pq_metrics = etl_report.get("parquet_metrics", {})
+            e1, e2, e3, e4 = st.columns(4)
+            with e1:
+                show_metric(
+                    "Enriched Sales Rows",
+                    f"{row_counts.get('sales_enriched', {}).get('actual', 0):,}",
+                )
+            with e2:
+                show_metric(
+                    "Parquet Partitions / Files",
+                    str(pq_metrics.get("sales_enriched", {}).get("file_count", "N/A")),
+                    "Hive-partitioned by year and state_id (Snappy)",
+                )
+            with e3:
+                corrupt_pass = etl_report.get("corrupt_records", {}).get("pass")
+                show_metric(
+                    "Corrupt Records Check",
+                    "PASS (0)" if corrupt_pass else "FAIL",
+                )
+            with e4:
+                overall = etl_report.get("overall_pass")
+                show_metric(
+                    "ETL Post-Validation",
+                    "PASS" if overall else "FAIL",
+                )
+
+        if not M5_PARQUET_DIR.exists():
+            st.warning(
+                f"Processed Parquet directory not found: {M5_PARQUET_DIR}"
+            )
+        else:
+            @st.cache_data
+            def _cached_parquet_filters(path_str: str):
+                return list_m5_parquet_filters(path_str)
+
+            filters = _cached_parquet_filters(str(M5_PARQUET_DIR))
+
+            f1, f2, f3, f4 = st.columns(4)
+            with f1:
+                sel_states = st.multiselect(
+                    "Partition: state_id",
+                    options=filters["states"],
+                    default=filters["states"],
+                )
+            with f2:
+                default_years = filters["years"][-2:] if len(filters["years"]) >= 2 else filters["years"]
+                sel_years = st.multiselect(
+                    "Partition: year",
+                    options=filters["years"],
+                    default=default_years,
+                )
+            with f3:
+                sel_stores = st.multiselect(
+                    "Store",
+                    options=filters["stores"],
+                    default=[],
+                    placeholder="All stores",
+                )
+            with f4:
+                sel_items = st.multiselect(
+                    "Item",
+                    options=filters["items"],
+                    default=[],
+                    placeholder="All items",
+                )
+
+            query_result = query_processed_m5_parquet(
+                M5_PARQUET_DIR,
+                states=sel_states,
+                years=sel_years,
+                stores=sel_stores,
+                items=sel_items,
+                preview_limit=100,
+            )
+
+            q1, q2, q3, q4 = st.columns(4)
+            with q1:
+                show_metric("Matched Rows", f"{query_result['row_count']:,}")
+            with q2:
+                show_metric("Query Time", f"{query_result['elapsed_ms']:.1f} ms")
+            with q3:
+                show_metric("Total Units Sold", f"{query_result['total_units']:,}")
+            with q4:
+                show_metric("Total Revenue", f"${query_result['total_revenue']:,.2f}")
+
+            if not query_result["monthly_trend"].empty:
+                st.subheader("Monthly Demand Trend (Filtered Parquet Scan)")
+                trend_chart = (
+                    alt.Chart(query_result["monthly_trend"])
+                    .mark_line(point=True)
+                    .encode(
+                        x=alt.X("year_month:N", title="Year-Month"),
+                        y=alt.Y("total_units:Q", title="Total Units Sold"),
+                        color=alt.Color("state_id:N", title="State"),
+                        tooltip=["year_month:N", "state_id:N", "total_units:Q"],
+                    )
+                    .properties(height=320)
+                )
+                st.altair_chart(trend_chart, use_container_width=True)
+
+            if not query_result["by_store_item"].empty:
+                st.subheader("Store-Item Aggregation")
+                st.dataframe(
+                    query_result["by_store_item"], use_container_width=True
+                )
+
+            st.subheader("Sample Enriched Parquet Records (Latest 100)")
+            st.dataframe(query_result["preview"], use_container_width=True)
+
+
+# ============================================================
+# SAVED EXPERIMENT FIGURES
+# ============================================================
+
+if page != "Live Playground":
+    st.divider()
+    st.subheader("🖼️ Saved Experiment Figures")
+
+    figure_names = [
+        "01_demand_fulfilment.png",
+        "02_daily_shortage.png",
+        "03_baseline_inventory.png",
+        "04_baseline_cost_breakdown.png",
+        "05_optimized_warehouse_inventory.png",
+        "06_lp_vs_nc_utilization.png",
+    ]
+
+    existing_figures = [
+        name
+        for name in figure_names
+        if (FIGURE_DIR / name).exists()
+    ]
+
+    if existing_figures:
+
+        columns = st.columns(2)
+
+        for index, name in enumerate(existing_figures):
+
+            with columns[index % 2]:
+
+                st.image(
+                    str(FIGURE_DIR / name),
+                    caption=(
+                        name.replace(".png", "")
+                        .replace("_", " ")
+                        .title()
+                    ),
+                    use_container_width=True,
+                )
+
+    else:
+        st.info(
+            "No saved experiment figures were found in "
+            "reports/final_results/figures."
+        )
 
 
 # ============================================================
